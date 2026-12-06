@@ -134,14 +134,25 @@ class ReservaOut(BaseModel):
 
 
 def _tem_elicitation_form(ctx: Context | None) -> bool:
-    if ctx is None:
+    """Verifica capability de elicitation no _meta DO REQUEST, nao da sessao."""
+    if ctx is None or ctx.request_context is None:
         return False
-    caps = ctx.client_capabilities
+    meta = ctx.request_context.meta
+    if meta is None:
+        return False
+    caps = meta.get("clientCapabilities")
     if caps is None:
         return False
-    if caps.elicitation is None:
+    # Pode vir como dict (raw _meta) ou como ClientCapabilities (parseado)
+    if hasattr(caps, "elicitation"):
+        elicitation = caps.elicitation
+    else:
+        elicitation = caps.get("elicitation")
+    if elicitation is None:
         return False
-    return caps.elicitation.form is not None
+    if hasattr(elicitation, "form"):
+        return elicitation.form is not None
+    return elicitation.get("form") is not None
 
 
 # ── Resource: politica://uso ───────────────────────────────────────────
