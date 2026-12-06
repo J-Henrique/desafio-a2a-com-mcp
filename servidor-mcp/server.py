@@ -4,12 +4,23 @@ Servidor MCP — Central de Salas da Hill Valley Tech.
 Transporte Streamable HTTP stateless em http://localhost:7301/mcp.
 """
 
+import json
+import os
 import sys
 from typing import Any
 
 from mcp.server.context import CallNext, HandlerResult, ServerRequestContext
 from mcp.server.mcpserver import MCPServer
+from mcp.server.mcpserver.context import Context
 from mcp.server.mcpserver.exceptions import ToolError
+from mcp.server.request_state import RequestStateSecurity
+from mcp.shared.exceptions import MCPError
+from mcp.types import (
+    ElicitRequest,
+    ElicitRequestFormParams,
+    InputRequiredResult,
+    MISSING_REQUIRED_CLIENT_CAPABILITY,
+)
 from pydantic import BaseModel
 
 from dados import (
@@ -57,6 +68,29 @@ class StderrLoggingMiddleware:
         return await call_next(ctx)
 
 
+# ── Segredo do requestState ────────────────────────────────────────────
+
+
+def _obter_request_state_security() -> RequestStateSecurity:
+    secret_hex = os.environ.get("REQUEST_STATE_SECRET", "")
+    if not secret_hex:
+        print(
+            "[mcp] AVISO: REQUEST_STATE_SECRET nao definido. "
+            "requestState sem protecao de integridade.",
+            file=sys.stderr,
+        )
+        return RequestStateSecurity.ephemeral(ttl=600.0)
+    if len(secret_hex) < 64:
+        print(
+            f"[mcp] AVISO: REQUEST_STATE_SECRET tem apenas {len(secret_hex)} chars "
+            f"({len(bytes.fromhex(secret_hex))} bytes). "
+            "Minimo recomendado: 32 bytes (64 hex).",
+            file=sys.stderr,
+        )
+    secret = bytes.fromhex(secret_hex)
+    return RequestStateSecurity(keys=[secret], ttl=600.0)
+
+
 # ── Modelos de saída ────────────────────────────────────────────────────
 
 
@@ -95,6 +129,20 @@ class ReservaOut(BaseModel):
     motivo: str | None = None
 
 
+# ── Helpers ────────────────────────────────────────────────────────────
+
+
+def _tem_elicitation_form(ctx: Context | None) -> bool:
+    if ctx is None:
+        return False
+    caps = ctx.client_capabilities
+    if caps is None:
+        return False
+    if caps.elicitation is None:
+        return False
+    return caps.elicitation.form is not None
+
+
 # ── MCPServer ──────────────────────────────────────────────────────────
 
 server = MCPServer(
@@ -103,6 +151,7 @@ server = MCPServer(
     title="Central de Salas",
     description="Gerencia as 5 salas de reuniao da Hill Valley Tech.",
     middleware=[StderrLoggingMiddleware()],
+    request_state_security=_obter_request_state_security(),
 )
 
 
@@ -138,8 +187,13 @@ def consultar_disponibilidade(sala: str, inicio: str, fim: str) -> Disponibilida
     name="reservar_sala",
     description="Reserva uma sala. Se o intervalo estiver ocupado, pergunta qual alternativa usar.",
 )
-def reservar_sala(sala: str, inicio: str, fim: str, responsavel: str) -> ReservaOut:
-    """Cria reserva. Caminho feliz: sala livre ou sem alternativas (erro)."""
+def reservar_sala(
+    sala: str,
+    inicio: str,
+    fim: str,
+    responsavel: str,
+    ctx: Context | None = None,
+) -> ReservaOut | InputRequiredResult:
     salas = carregar_salas()
     validar_politica(sala, inicio, fim, salas)
 
@@ -149,10 +203,120 @@ def reservar_sala(sala: str, inicio: str, fim: str, responsavel: str) -> Reserva
 
     conflitos = conflitos_no_intervalo(sala, inicio_dt, fim_dt, _reservas)
 
+    # Retry: input_responses + requestState
+    rs_plaintext: str | None = None
+    if ctx is not None and ctx.request_context is not None:
+        params = ctx.request_context.params or {}
+        rs_plaintext = params.get("requestState")
+
+    if rs_plaintext:
+        state = json.loads(rs_plaintext)
+        sala = state["sala"]
+        inicio = state["inicio"]
+        fim = state["fim"]
+        responsavel = state["responsavel"]
+
+        sala_obj = sala_existe(sala, salas)
+        inicio_dt = parse_iso(inicio)
+        fim_dt = parse_iso(fim)
+
+        input_resp = ctx.input_responses if ctx else {}
+        for key, resp in input_resp.items():
+            action = resp.action if hasattr(resp, "action") else resp.get("action")
+            content = resp.content if hasattr(resp, "content") else resp.get("content")
+
+            if action in ("decline", "cancel"):
+                return ReservaOut(reservado=False, motivo="recusado")
+
+            escolha = dict(content).get("sala") if content else None
+            if escolha:
+                sala = escolha
+                break
+
+        alt_ids = [a["id"] for a in alternativas_livres(sala_obj, inicio_dt, fim_dt, salas, _reservas)]
+        if sala not in alt_ids:
+            raise ToolError(f"Sala invalida: {sala}")
+
+        reserva = {
+            "id": nova_reserva_id(),
+            "sala": sala,
+            "inicio": inicio,
+            "fim": fim,
+            "responsavel": responsavel,
+        }
+        _reservas.append(reserva)
+        return ReservaOut(
+            reserva=reserva["id"],
+            reservado=True,
+            sala=sala,
+            inicio=inicio,
+            fim=fim,
+            responsavel=responsavel,
+            politica=POLITICA_VERSAO,
+        )
+
+    # Primeiro request: conflito?
     if conflitos:
         alternativas = alternativas_livres(sala_obj, inicio_dt, fim_dt, salas, _reservas)
-        # MRTR será implementado na Fase 4.
-        raise ToolError("Sem alternativas disponiveis no intervalo")
+        if not alternativas:
+            raise ToolError("Sem alternativas disponiveis no intervalo")
+
+        # Checar capability
+        if not _tem_elicitation_form(ctx):
+            raise MCPError(
+                code=MISSING_REQUIRED_CLIENT_CAPABILITY,
+                message=(
+                    "Client did not declare the form elicitation capability "
+                    "required by resolver '__main__:escolha_de_sala'"
+                ),
+                data={
+                    "requiredCapabilities": {
+                        "elicitation": {"form": {}}
+                    }
+                },
+            )
+
+        alt_ids = [a["id"] for a in alternativas]
+        if len(alt_ids) == 1:
+            schema_field: dict[str, Any] = {
+                "type": "string",
+                "const": alt_ids[0],
+                "title": "Sala",
+                "description": "Sala alternativa escolhida",
+            }
+        else:
+            schema_field = {
+                "type": "string",
+                "enum": alt_ids,
+                "title": "Sala",
+                "description": "Sala alternativa escolhida",
+            }
+
+        requested_schema: dict[str, Any] = {
+            "type": "object",
+            "properties": {"sala": schema_field},
+            "required": ["sala"],
+        }
+
+        payload = json.dumps({
+            "sala": sala,
+            "inicio": inicio,
+            "fim": fim,
+            "responsavel": responsavel,
+        })
+
+        return InputRequiredResult(
+            request_state=payload,
+            input_requests={
+                "__main__:escolha_de_sala": ElicitRequest(
+                    params=ElicitRequestFormParams(
+                        mode="form",
+                        message="A sala pedida esta ocupada nesse intervalo. Escolha uma alternativa.",
+                        requested_schema=requested_schema,
+                    ),
+                ),
+            },
+        )
 
     # Caminho feliz: sem conflitos
     reserva = {
@@ -163,7 +327,6 @@ def reservar_sala(sala: str, inicio: str, fim: str, responsavel: str) -> Reserva
         "responsavel": responsavel,
     }
     _reservas.append(reserva)
-
     return ReservaOut(
         reserva=reserva["id"],
         reservado=True,
