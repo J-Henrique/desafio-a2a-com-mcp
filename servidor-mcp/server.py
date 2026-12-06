@@ -7,6 +7,7 @@ Transporte Streamable HTTP stateless em http://localhost:7301/mcp.
 import json
 import os
 import sys
+from pathlib import Path
 from typing import Any
 
 from mcp.server.context import CallNext, HandlerResult, ServerRequestContext
@@ -33,9 +34,9 @@ from dados import (
     validar_politica,
 )
 
-POLITICA_VERSAO = "2026-11-01"
+DADOS_DIR = Path(__file__).resolve().parent.parent / "dados"
 
-# ── Estado em memória ──────────────────────────────────────────────────
+# ── Estado em memória ──────────────────────────────────────────────────────────
 
 _reservas: list[dict] = carregar_reservas()
 _proximo_id: int = max(int(r["id"].split("-")[1]) for r in _reservas) + 1 if _reservas else 1
@@ -143,6 +144,21 @@ def _tem_elicitation_form(ctx: Context | None) -> bool:
     return caps.elicitation.form is not None
 
 
+# ── Resource: politica://uso ───────────────────────────────────────────
+
+
+def _politica_versao() -> str:
+    """Extrai a versão da política da primeira linha do arquivo."""
+    texto = _politica_texto()
+    primeira = texto.strip().split("\n")[0]
+    return primeira.removeprefix("versao:").strip()
+
+
+def _politica_texto() -> str:
+    caminho = DADOS_DIR / "politica-de-uso.md"
+    return caminho.read_text(encoding="utf-8")
+
+
 # ── MCPServer ──────────────────────────────────────────────────────────
 
 server = MCPServer(
@@ -153,6 +169,20 @@ server = MCPServer(
     middleware=[StderrLoggingMiddleware()],
     request_state_security=_obter_request_state_security(),
 )
+
+
+@server.resource(
+    uri="politica://uso",
+    name="Politica de Uso",
+    description="Regras de uso das salas de reuniao.",
+    mime_type="text/markdown",
+)
+def politica_uso() -> str:
+    return _politica_texto()
+
+
+# Usa a versão lida do resource em vez de hardcoded
+POLITICA_VERSAO = _politica_versao()
 
 
 @server.tool(
