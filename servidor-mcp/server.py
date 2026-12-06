@@ -9,6 +9,7 @@ from typing import Any
 
 from mcp.server.context import CallNext, HandlerResult, ServerRequestContext
 from mcp.server.mcpserver import MCPServer
+from mcp.server.mcpserver.exceptions import ToolError
 from pydantic import BaseModel
 
 from dados import (
@@ -21,6 +22,7 @@ from dados import (
     validar_politica,
 )
 
+POLITICA_VERSAO = "2026-11-01"
 
 # ── Estado em memória ──────────────────────────────────────────────────
 
@@ -82,6 +84,17 @@ class Disponibilidade(BaseModel):
     conflitos: list[ConflitoOut]
 
 
+class ReservaOut(BaseModel):
+    reserva: str | None = None
+    reservado: bool = True
+    sala: str | None = None
+    inicio: str | None = None
+    fim: str | None = None
+    responsavel: str | None = None
+    politica: str | None = None
+    motivo: str | None = None
+
+
 # ── MCPServer ──────────────────────────────────────────────────────────
 
 server = MCPServer(
@@ -118,6 +131,47 @@ def consultar_disponibilidade(sala: str, inicio: str, fim: str) -> Disponibilida
         sala=sala,
         livre=len(conflitos) == 0,
         conflitos=[ConflitoOut(**c) for c in conflitos],
+    )
+
+
+@server.tool(
+    name="reservar_sala",
+    description="Reserva uma sala. Se o intervalo estiver ocupado, pergunta qual alternativa usar.",
+)
+def reservar_sala(sala: str, inicio: str, fim: str, responsavel: str) -> ReservaOut:
+    """Cria reserva. Caminho feliz: sala livre ou sem alternativas (erro)."""
+    salas = carregar_salas()
+    validar_politica(sala, inicio, fim, salas)
+
+    sala_obj = sala_existe(sala, salas)
+    inicio_dt = parse_iso(inicio)
+    fim_dt = parse_iso(fim)
+
+    conflitos = conflitos_no_intervalo(sala, inicio_dt, fim_dt, _reservas)
+
+    if conflitos:
+        alternativas = alternativas_livres(sala_obj, inicio_dt, fim_dt, salas, _reservas)
+        # MRTR será implementado na Fase 4.
+        raise ToolError("Sem alternativas disponiveis no intervalo")
+
+    # Caminho feliz: sem conflitos
+    reserva = {
+        "id": nova_reserva_id(),
+        "sala": sala,
+        "inicio": inicio,
+        "fim": fim,
+        "responsavel": responsavel,
+    }
+    _reservas.append(reserva)
+
+    return ReservaOut(
+        reserva=reserva["id"],
+        reservado=True,
+        sala=sala,
+        inicio=inicio,
+        fim=fim,
+        responsavel=responsavel,
+        politica=POLITICA_VERSAO,
     )
 
 
