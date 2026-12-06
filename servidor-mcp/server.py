@@ -4,22 +4,35 @@ Servidor MCP — Central de Salas da Hill Valley Tech.
 Transporte Streamable HTTP stateless em http://localhost:7301/mcp.
 """
 
-import json
 import sys
-from pathlib import Path
 from typing import Any
 
 from mcp.server.context import CallNext, HandlerResult, ServerRequestContext
 from mcp.server.mcpserver import MCPServer
-from mcp.types import Tool
-from pydantic import BaseModel, Field
+from pydantic import BaseModel
 
-DADOS_DIR = Path(__file__).resolve().parent.parent / "dados"
+from dados import (
+    alternativas_livres,
+    carregar_reservas,
+    carregar_salas,
+    conflitos_no_intervalo,
+    parse_iso,
+    sala_existe,
+    validar_politica,
+)
 
 
-def carregar_salas() -> list[dict]:
-    with open(DADOS_DIR / "salas.json", encoding="utf-8") as f:
-        return json.load(f)
+# ── Estado em memória ──────────────────────────────────────────────────
+
+_reservas: list[dict] = carregar_reservas()
+_proximo_id: int = max(int(r["id"].split("-")[1]) for r in _reservas) + 1 if _reservas else 1
+
+
+def nova_reserva_id() -> str:
+    global _proximo_id
+    rid = f"res-{_proximo_id:04d}"
+    _proximo_id += 1
+    return rid
 
 
 # ── Middleware: logging no stderr ──────────────────────────────────────
@@ -56,6 +69,19 @@ class ListaDeSalas(BaseModel):
     salas: list[SalaOut]
 
 
+class ConflitoOut(BaseModel):
+    id: str
+    inicio: str
+    fim: str
+    responsavel: str
+
+
+class Disponibilidade(BaseModel):
+    sala: str
+    livre: bool
+    conflitos: list[ConflitoOut]
+
+
 # ── MCPServer ──────────────────────────────────────────────────────────
 
 server = MCPServer(
@@ -72,7 +98,27 @@ server = MCPServer(
     description="Lista todas as salas com capacidade e recursos.",
 )
 def listar_salas() -> ListaDeSalas:
-    return ListaDeSalas(salas=[SalaOut(**s) for s in carregar_salas()])
+    salas = carregar_salas()
+    return ListaDeSalas(salas=[SalaOut(**s) for s in salas])
+
+
+@server.tool(
+    name="consultar_disponibilidade",
+    description="Diz se uma sala esta livre no intervalo, e quais reservas conflitam.",
+)
+def consultar_disponibilidade(sala: str, inicio: str, fim: str) -> Disponibilidade:
+    salas = carregar_salas()
+    validar_politica(sala, inicio, fim, salas)
+
+    inicio_dt = parse_iso(inicio)
+    fim_dt = parse_iso(fim)
+    conflitos = conflitos_no_intervalo(sala, inicio_dt, fim_dt, _reservas)
+
+    return Disponibilidade(
+        sala=sala,
+        livre=len(conflitos) == 0,
+        conflitos=[ConflitoOut(**c) for c in conflitos],
+    )
 
 
 # ── Entrypoint ─────────────────────────────────────────────────────────
