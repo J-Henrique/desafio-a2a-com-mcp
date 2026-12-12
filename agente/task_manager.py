@@ -34,6 +34,7 @@ class Task:
         self.request_state: str | None = None
         self.mcp_args: dict[str, str] | None = None
         self.elicitation_key: str = ""
+        self.traceparent: str = ""
 
     @property
     def is_terminal(self) -> bool:

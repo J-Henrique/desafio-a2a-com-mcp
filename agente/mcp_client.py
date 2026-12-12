@@ -69,6 +69,7 @@ async def reservar(
     *,
     input_responses: dict[str, Any] | None = None,
     request_state: str | None = None,
+    traceparent: str = "",
 ) -> CallToolResult | InputRequiredResult:
     return await client.session.call_tool(
         "reservar_sala",
@@ -80,6 +81,6 @@ async def reservar(
         },
         input_responses=input_responses,
         request_state=request_state,
-        meta=_build_meta(),
+        meta=_build_meta(traceparent),
         allow_input_required=True,
     )

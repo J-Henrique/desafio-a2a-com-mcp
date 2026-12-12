@@ -34,6 +34,21 @@ def _log(msg: str) -> None:
     print(f"[agente-a2a] {msg}", file=sys.stderr)
 
 
+def _extract_error(exc: BaseException) -> str:
+    """Extrai a mensagem real de dentro de ExceptionGroup do MCP client."""
+    if isinstance(exc, BaseExceptionGroup):
+        for e in exc.exceptions:
+            msg = _extract_error(e)
+            if "Error executing" in msg or "Sala" in msg or "Fora" in msg or "Duracao" in msg or "Intervalo" in msg:
+                return msg
+            if msg:
+                return msg
+    msg = str(exc)
+    if msg.startswith("'") and msg.endswith("'"):
+        msg = msg[1:-1]
+    return msg.split("\n")[0][:300] if msg else "Unknown error"
+
+
 # ── Task Manager ───────────────────────────────────────────────────────
 
 manager = TaskManager()
@@ -136,7 +151,6 @@ async def handle_send_message(params: dict, traceparent: str) -> JSONResponse:
     text = msg.get("parts", [{}])[0].get("text", "")
     task_id = msg.get("taskId")
 
-    # Continuacao
     if task_id:
         task = manager.obter(task_id)
         if not task:
@@ -145,14 +159,13 @@ async def handle_send_message(params: dict, traceparent: str) -> JSONResponse:
             return _rpc_error(None, -32602, "Task is in terminal state")
 
         escolha = _parse_escolha(text)
-        if escolha:
-            return await _processar_escolha(task, escolha)
+        if escolha is not None:
+            return await _processar_escolha(task, escolha, traceparent)
         return _rpc_error(None, -32602, "Invalid continuation")
 
-    # Nova Task
     args = _parse_reservar(text)
     if not args:
-        return _rpc_error(None, -32602, "Invalid request format: use 'reservar sala=... inicio=... fim=... responsavel=...'")
+        return _rpc_error(None, -32602, "Invalid request format")
 
     task = manager.criar()
     manager.add_history(task, "ROLE_USER", text, msg_id)
@@ -171,12 +184,14 @@ async def _processar_reserva(task: "Task", args: dict[str, str], traceparent: st
         async with MCPClient(MCP_URL) as mcp:
             result = await mcp_reservar(
                 mcp, args["sala"], args["inicio"], args["fim"], args["responsavel"],
+                traceparent=traceparent,
             )
 
             if isinstance(result, InputRequiredResult):
                 task.state = TASK_STATE_INPUT_REQUIRED
                 task.request_state = result.request_state
                 task.mcp_args = args
+                task.traceparent = traceparent
 
                 ir = result.input_requests
                 task.elicitation_key = list(ir.keys())[0]
@@ -186,17 +201,29 @@ async def _processar_reserva(task: "Task", args: dict[str, str], traceparent: st
                 task.message_text = f"alternativas: {alt_text}"
                 manager.add_history(task, "ROLE_AGENT", task.message_text)
                 _log(f"task {task.id}: pausada INPUT_REQUIRED, alternativas: {alt_text}")
+            elif result.is_error:
+                error_text = result.content[0].text if result.content else "Erro ao executar reserva"
+                task.state = TASK_STATE_FAILED
+                task.message_text = error_text
+                manager.add_history(task, "ROLE_AGENT", error_text)
+                _log(f"task {task.id}: failed - {error_text}")
             else:
-                sc = result.structured_content
-                text_msg = f"Reserva {sc['reserva']} confirmada na {sc['sala']}."
+                sc = result.structured_content or {}
+                text_msg = f"Reserva {sc.get('reserva', '???')} confirmada na {sc.get('sala', '???')}."
                 task.state = TASK_STATE_COMPLETED
                 task.message_text = text_msg
                 task.request_state = None
                 artifact_text = json.dumps(sc)
                 manager.add_history(task, "ROLE_AGENT", text_msg)
                 manager.add_artifact(task, "reserva", artifact_text)
-                _log(f"task {task.id}: completa, {sc['reserva']}")
+                _log(f"task {task.id}: completa, {sc.get('reserva', '???')}")
 
+    except BaseExceptionGroup as eg:
+        error_text = _extract_error(eg)
+        task.state = TASK_STATE_FAILED
+        task.message_text = error_text
+        manager.add_history(task, "ROLE_AGENT", error_text)
+        _log(f"task {task.id}: failed - {error_text}")
     except Exception as exc:
         task.state = TASK_STATE_FAILED
         error_text = str(exc)
@@ -207,7 +234,7 @@ async def _processar_reserva(task: "Task", args: dict[str, str], traceparent: st
     return _rpc_result(None, {"task": task.to_dict()})
 
 
-async def _processar_escolha(task: "Task", escolha: str) -> JSONResponse:
+async def _processar_escolha(task: "Task", escolha: str, traceparent: str = "") -> JSONResponse:
     if escolha == "recusar":
         task.state = TASK_STATE_CANCELED
         task.message_text = "Reserva cancelada."
@@ -216,7 +243,6 @@ async def _processar_escolha(task: "Task", escolha: str) -> JSONResponse:
         _log(f"task {task.id}: cancelada pelo usuario")
         return _rpc_result(None, {"task": task.to_dict()})
 
-    # Escolheu uma alternativa
     args = task.mcp_args or {}
     task.state = TASK_STATE_WORKING
 
@@ -224,44 +250,65 @@ async def _processar_escolha(task: "Task", escolha: str) -> JSONResponse:
         from mcp import Client as MCPClient
         from mcp.types import InputRequiredResult
 
-        # Retry
         key = task.elicitation_key or "__main__:escolha_de_sala"
+        tp = traceparent or task.traceparent or ""
+
         async with MCPClient(MCP_URL) as mcp:
             result = await mcp_reservar(
                 mcp, args.get("sala", ""), args.get("inicio", ""),
                 args.get("fim", ""), args.get("responsavel", ""),
                 input_responses={key: {"action": "accept", "content": {"sala": escolha}}},
                 request_state=task.request_state,
+                traceparent=tp,
             )
 
             if isinstance(result, InputRequiredResult):
-                # Ainda precisa de mais escolha (nao esperado mas tratado)
                 task.state = TASK_STATE_INPUT_REQUIRED
-                sc = result.input_requests
-                chave = list(sc.keys())[0]
-                schema = sc[chave].params.requested_schema
+                ir = result.input_requests
+                chave = list(ir.keys())[0]
+                schema = ir[chave].params.requested_schema
                 alts = schema["properties"]["sala"].get("enum") or [schema["properties"]["sala"]["const"]]
                 alt_text = ", ".join(alts)
-                task.mesage_text = f"alternativas: {alt_text}"
-                manager.add_history(task, "ROLE_AGENT", task.mesage_text)
+                task.message_text = f"alternativas: {alt_text}"
+                manager.add_history(task, "ROLE_AGENT", task.message_text)
                 return _rpc_result(None, {"task": task.to_dict()})
 
-            sc = result.structured_content
-            text_msg = f"Reserva {sc['reserva']} confirmada na {sc['sala']}."
-            task.state = TASK_STATE_COMPLETED
-            task.message_text = text_msg
-            task.request_state = None
-            artifact_text = json.dumps(sc)
-            manager.add_history(task, "ROLE_AGENT", text_msg)
-            manager.add_artifact(task, "reserva", artifact_text)
-            _log(f"task {task.id}: retry completa, {sc['reserva']}")
+            elif result.is_error:
+                err = result.content[0].text if result.content else "Erro na reserva"
+                task.state = TASK_STATE_FAILED
+                task.message_text = err
+                manager.add_history(task, "ROLE_AGENT", err)
+                _log(f"task {task.id}: retry failed - {err}")
+                return _rpc_result(None, {"task": task.to_dict()})
 
-    except Exception as exc:
+            else:
+                sc = result.structured_content or {}
+                text_msg = f"Reserva {sc.get('reserva', '???')} confirmada na {sc.get('sala', '???')}."
+                task.state = TASK_STATE_COMPLETED
+                task.message_text = text_msg
+                task.request_state = None
+                artifact_text = json.dumps(sc)
+                manager.add_history(task, "ROLE_AGENT", text_msg)
+                manager.add_artifact(task, "reserva", artifact_text)
+                _log(f"task {task.id}: retry completa, {sc.get('reserva', '???')}")
+                return _rpc_result(None, {"task": task.to_dict()})
+
+    except BaseExceptionGroup as eg:
+        error_text = _extract_error(eg)
         task.state = TASK_STATE_FAILED
-        error_text = str(exc)
         task.message_text = error_text
         manager.add_history(task, "ROLE_AGENT", error_text)
         _log(f"task {task.id}: retry failed - {error_text}")
+    except Exception as exc:
+        error_text = str(exc)
+        if "Sala invalida" in error_text or "Sem alternativas" in error_text:
+            task.state = TASK_STATE_INPUT_REQUIRED
+            task.message_text = error_text
+        else:
+            task.state = TASK_STATE_FAILED
+            task.message_text = error_text
+        manager.add_history(task, "ROLE_AGENT", error_text)
+        _log(f"task {task.id}: retry result - {error_text}")
 
     return _rpc_result(None, {"task": task.to_dict()})
 
