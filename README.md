@@ -17,17 +17,18 @@ source .venv/bin/activate
 pip install -r requirements.txt
 ```
 
-### Gerar segredo do requestState
+### Gerar segredo do requestState (uma vez)
 
 ```bash
-export REQUEST_STATE_SECRET=$(python3 -c "import secrets; print(secrets.token_hex(32))")
+python3 -c "import secrets; print(f'REQUEST_STATE_SECRET={secrets.token_hex(32)}')" > .env
 ```
 
-> Opcional: salve no `.env` para persistir entre sessões.
+O `.env` já está no `.gitignore` — nunca vai pro repositório.
 
 ### Terminal 1: servidor MCP
 
 ```bash
+source .env
 source .venv/bin/activate
 cd servidor-mcp && python server.py
 # escuta em http://127.0.0.1:7301/mcp
@@ -36,6 +37,7 @@ cd servidor-mcp && python server.py
 ### Terminal 2: agente A2A
 
 ```bash
+source .env
 source .venv/bin/activate
 cd agente && python server.py
 # escuta em http://127.0.0.1:7300
