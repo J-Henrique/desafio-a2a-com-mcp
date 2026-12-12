@@ -140,10 +140,10 @@ def _tem_elicitation_form(ctx: Context | None) -> bool:
     meta = ctx.request_context.meta
     if meta is None:
         return False
-    caps = meta.get("clientCapabilities")
+    # Tenta as duas chaves: curta (parseada pelo SDK) e longa (raw wire)
+    caps = meta.get("clientCapabilities") or meta.get("io.modelcontextprotocol/clientCapabilities")
     if caps is None:
         return False
-    # Pode vir como dict (raw _meta) ou como ClientCapabilities (parseado)
     if hasattr(caps, "elicitation"):
         elicitation = caps.elicitation
     else:

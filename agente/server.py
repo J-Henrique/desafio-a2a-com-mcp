@@ -275,7 +275,10 @@ async def _processar_escolha(task: "Task", escolha: str, traceparent: str = "") 
 
             elif result.is_error:
                 err = result.content[0].text if result.content else "Erro na reserva"
-                task.state = TASK_STATE_FAILED
+                if "Sala invalida" in err or "Sem alternativas" in err:
+                    task.state = TASK_STATE_INPUT_REQUIRED
+                else:
+                    task.state = TASK_STATE_FAILED
                 task.message_text = err
                 manager.add_history(task, "ROLE_AGENT", err)
                 _log(f"task {task.id}: retry failed - {err}")
@@ -295,10 +298,13 @@ async def _processar_escolha(task: "Task", escolha: str, traceparent: str = "") 
 
     except BaseExceptionGroup as eg:
         error_text = _extract_error(eg)
-        task.state = TASK_STATE_FAILED
+        if "Sala invalida" in error_text or "Sem alternativas" in error_text:
+            task.state = TASK_STATE_INPUT_REQUIRED
+        else:
+            task.state = TASK_STATE_FAILED
         task.message_text = error_text
         manager.add_history(task, "ROLE_AGENT", error_text)
-        _log(f"task {task.id}: retry failed - {error_text}")
+        _log(f"task {task.id}: retry result - {error_text}")
     except Exception as exc:
         error_text = str(exc)
         if "Sala invalida" in error_text or "Sem alternativas" in error_text:
