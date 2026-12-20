@@ -7,9 +7,10 @@ E responde a SendMessage/GetTask em /a2a (JSON-RPC).
 
 from __future__ import annotations
 
-import asyncio
 import json
 import sys
+from collections.abc import AsyncGenerator
+from contextlib import asynccontextmanager
 from typing import Any
 
 from starlette.applications import Starlette
@@ -18,7 +19,7 @@ from starlette.responses import JSONResponse
 from starlette.routing import Route
 from uvicorn import Config, Server
 
-from mcp_client import MCP_URL, reservar as mcp_reservar
+from mcp_client import MCP_URL, fechar_cliente, reservar as mcp_reservar, iniciar_cliente, obter_cliente
 from task_manager import (
     TASK_STATE_CANCELED,
     TASK_STATE_COMPLETED,
@@ -95,8 +96,6 @@ AGENT_CARD = {
 
 
 # ── Parser ─────────────────────────────────────────────────────────────
-
-MCP_CLIENT_LOCK = asyncio.Lock()
 
 
 def _parse_reservar(text: str) -> dict[str, str] | None:
@@ -178,45 +177,44 @@ async def _processar_reserva(task: "Task", args: dict[str, str], traceparent: st
     task.state = TASK_STATE_WORKING
 
     try:
-        from mcp import Client as MCPClient
         from mcp.types import InputRequiredResult
 
-        async with MCPClient(MCP_URL) as mcp:
-            result = await mcp_reservar(
-                mcp, args["sala"], args["inicio"], args["fim"], args["responsavel"],
-                traceparent=traceparent,
-            )
+        mcp = obter_cliente()
+        result = await mcp_reservar(
+            mcp, args["sala"], args["inicio"], args["fim"], args["responsavel"],
+            traceparent=traceparent,
+        )
 
-            if isinstance(result, InputRequiredResult):
-                task.state = TASK_STATE_INPUT_REQUIRED
-                task.request_state = result.request_state
-                task.mcp_args = args
-                task.traceparent = traceparent
+        if isinstance(result, InputRequiredResult):
+            task.state = TASK_STATE_INPUT_REQUIRED
+            task.request_state = result.request_state
+            task.mcp_args = args
+            task.traceparent = traceparent
 
-                ir = result.input_requests
-                task.elicitation_key = list(ir.keys())[0]
-                schema = ir[task.elicitation_key].params.requested_schema
-                alts = schema["properties"]["sala"].get("enum") or [schema["properties"]["sala"]["const"]]
-                alt_text = ", ".join(alts)
-                task.message_text = f"alternativas: {alt_text}"
-                manager.add_history(task, "ROLE_AGENT", task.message_text)
-                _log(f"task {task.id}: pausada INPUT_REQUIRED, alternativas: {alt_text}")
-            elif result.is_error:
-                error_text = result.content[0].text if result.content else "Erro ao executar reserva"
-                task.state = TASK_STATE_FAILED
-                task.message_text = error_text
-                manager.add_history(task, "ROLE_AGENT", error_text)
-                _log(f"task {task.id}: failed - {error_text}")
-            else:
-                sc = result.structured_content or {}
-                text_msg = f"Reserva {sc.get('reserva', '???')} confirmada na {sc.get('sala', '???')}."
-                task.state = TASK_STATE_COMPLETED
-                task.message_text = text_msg
-                task.request_state = None
-                artifact_text = json.dumps(sc)
-                manager.add_history(task, "ROLE_AGENT", text_msg)
-                manager.add_artifact(task, "reserva", artifact_text)
-                _log(f"task {task.id}: completa, {sc.get('reserva', '???')}")
+            ir = result.input_requests
+            task.elicitation_key = list(ir.keys())[0]
+            schema = ir[task.elicitation_key].params.requested_schema
+            alts = schema["properties"]["sala"].get("enum") or [schema["properties"]["sala"]["const"]]
+            alt_text = ", ".join(alts)
+            task.message_text = f"alternativas: {alt_text}"
+            manager.add_history(task, "ROLE_AGENT", task.message_text)
+            _log(f"task {task.id}: pausada INPUT_REQUIRED, alternativas: {alt_text}")
+        elif result.is_error:
+            error_text = result.content[0].text if result.content else "Erro ao executar reserva"
+            task.state = TASK_STATE_FAILED
+            task.message_text = error_text
+            manager.add_history(task, "ROLE_AGENT", error_text)
+            _log(f"task {task.id}: failed - {error_text}")
+        else:
+            sc = result.structured_content or {}
+            text_msg = f"Reserva {sc.get('reserva', '???')} confirmada na {sc.get('sala', '???')}."
+            task.state = TASK_STATE_COMPLETED
+            task.message_text = text_msg
+            task.request_state = None
+            artifact_text = json.dumps(sc)
+            manager.add_history(task, "ROLE_AGENT", text_msg)
+            manager.add_artifact(task, "reserva", artifact_text)
+            _log(f"task {task.id}: completa, {sc.get('reserva', '???')}")
 
     except BaseExceptionGroup as eg:
         error_text = _extract_error(eg)
@@ -247,54 +245,53 @@ async def _processar_escolha(task: "Task", escolha: str, traceparent: str = "") 
     task.state = TASK_STATE_WORKING
 
     try:
-        from mcp import Client as MCPClient
         from mcp.types import InputRequiredResult
 
         key = task.elicitation_key or "__main__:escolha_de_sala"
         tp = traceparent or task.traceparent or ""
+        mcp = obter_cliente()
 
-        async with MCPClient(MCP_URL) as mcp:
-            result = await mcp_reservar(
-                mcp, args.get("sala", ""), args.get("inicio", ""),
-                args.get("fim", ""), args.get("responsavel", ""),
-                input_responses={key: {"action": "accept", "content": {"sala": escolha}}},
-                request_state=task.request_state,
-                traceparent=tp,
-            )
+        result = await mcp_reservar(
+            mcp, args.get("sala", ""), args.get("inicio", ""),
+            args.get("fim", ""), args.get("responsavel", ""),
+            input_responses={key: {"action": "accept", "content": {"sala": escolha}}},
+            request_state=task.request_state,
+            traceparent=tp,
+        )
 
-            if isinstance(result, InputRequiredResult):
+        if isinstance(result, InputRequiredResult):
+            task.state = TASK_STATE_INPUT_REQUIRED
+            ir = result.input_requests
+            chave = list(ir.keys())[0]
+            schema = ir[chave].params.requested_schema
+            alts = schema["properties"]["sala"].get("enum") or [schema["properties"]["sala"]["const"]]
+            alt_text = ", ".join(alts)
+            task.message_text = f"alternativas: {alt_text}"
+            manager.add_history(task, "ROLE_AGENT", task.message_text)
+            return _rpc_result(None, {"task": task.to_dict()})
+
+        elif result.is_error:
+            err = result.content[0].text if result.content else "Erro na reserva"
+            if "Sala invalida" in err or "Sem alternativas" in err:
                 task.state = TASK_STATE_INPUT_REQUIRED
-                ir = result.input_requests
-                chave = list(ir.keys())[0]
-                schema = ir[chave].params.requested_schema
-                alts = schema["properties"]["sala"].get("enum") or [schema["properties"]["sala"]["const"]]
-                alt_text = ", ".join(alts)
-                task.message_text = f"alternativas: {alt_text}"
-                manager.add_history(task, "ROLE_AGENT", task.message_text)
-                return _rpc_result(None, {"task": task.to_dict()})
-
-            elif result.is_error:
-                err = result.content[0].text if result.content else "Erro na reserva"
-                if "Sala invalida" in err or "Sem alternativas" in err:
-                    task.state = TASK_STATE_INPUT_REQUIRED
-                else:
-                    task.state = TASK_STATE_FAILED
-                task.message_text = err
-                manager.add_history(task, "ROLE_AGENT", err)
-                _log(f"task {task.id}: retry failed - {err}")
-                return _rpc_result(None, {"task": task.to_dict()})
-
             else:
-                sc = result.structured_content or {}
-                text_msg = f"Reserva {sc.get('reserva', '???')} confirmada na {sc.get('sala', '???')}."
-                task.state = TASK_STATE_COMPLETED
-                task.message_text = text_msg
-                task.request_state = None
-                artifact_text = json.dumps(sc)
-                manager.add_history(task, "ROLE_AGENT", text_msg)
-                manager.add_artifact(task, "reserva", artifact_text)
-                _log(f"task {task.id}: retry completa, {sc.get('reserva', '???')}")
-                return _rpc_result(None, {"task": task.to_dict()})
+                task.state = TASK_STATE_FAILED
+            task.message_text = err
+            manager.add_history(task, "ROLE_AGENT", err)
+            _log(f"task {task.id}: retry failed - {err}")
+            return _rpc_result(None, {"task": task.to_dict()})
+
+        else:
+            sc = result.structured_content or {}
+            text_msg = f"Reserva {sc.get('reserva', '???')} confirmada na {sc.get('sala', '???')}."
+            task.state = TASK_STATE_COMPLETED
+            task.message_text = text_msg
+            task.request_state = None
+            artifact_text = json.dumps(sc)
+            manager.add_history(task, "ROLE_AGENT", text_msg)
+            manager.add_artifact(task, "reserva", artifact_text)
+            _log(f"task {task.id}: retry completa, {sc.get('reserva', '???')}")
+            return _rpc_result(None, {"task": task.to_dict()})
 
     except BaseExceptionGroup as eg:
         error_text = _extract_error(eg)
@@ -358,6 +355,17 @@ async def a2a_handler(request: Request) -> JSONResponse:
         return _rpc_error(rpc_id, -32601, "Method not found")
 
 
+# ── Lifespan (startup/shutdown) ────────────────────────────────────────
+
+
+@asynccontextmanager
+async def _lifespan(app: Starlette) -> AsyncGenerator[None, None]:
+    _log("iniciando MCP client persistente...")
+    await iniciar_cliente()
+    yield
+    await fechar_cliente()
+
+
 # ── Starlette App ──────────────────────────────────────────────────────
 
 routes = [
@@ -365,7 +373,7 @@ routes = [
     Route("/a2a", endpoint=a2a_handler, methods=["POST"]),
 ]
 
-app = Starlette(routes=routes)
+app = Starlette(routes=routes, lifespan=_lifespan)
 
 
 # ── Entrypoint ─────────────────────────────────────────────────────────

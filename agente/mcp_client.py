@@ -25,6 +25,32 @@ MCP_URL = "http://127.0.0.1:7301/mcp"
 
 CLIENT_INFO = Implementation(name="agente-central-de-salas", version="1.0.0")
 
+_mcp_client: Client | None = None
+
+
+async def iniciar_cliente() -> Client:
+    """Cria e entra um MCPClient persistente. Só chama uma vez no startup."""
+    global _mcp_client
+    _mcp_client = Client(MCP_URL)
+    await _mcp_client.__aenter__()
+    _log("MCP client persistente iniciado")
+    return _mcp_client
+
+
+def obter_cliente() -> Client:
+    """Devolve o cliente MCP persistente."""
+    assert _mcp_client is not None, "iniciar_cliente() não foi chamado"
+    return _mcp_client
+
+
+async def fechar_cliente() -> None:
+    """Fecha o cliente MCP persistente."""
+    global _mcp_client
+    if _mcp_client is not None:
+        await _mcp_client.__aexit__(None, None, None)
+        _mcp_client = None
+        _log("MCP client persistente fechado")
+
 
 def _log(msg: str) -> None:
     print(f"[agente-cliente] {msg}", file=sys.stderr)
